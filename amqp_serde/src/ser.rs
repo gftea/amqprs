@@ -51,90 +51,107 @@ where
 
     type SerializeStructVariant = Self;
 
+    #[inline]
     fn serialize_bool(self, v: bool) -> Result<Self::Ok> {
         self.output.put_u8(v as u8);
 
         Ok(())
     }
 
+    #[inline]
     fn serialize_i8(self, v: i8) -> Result<Self::Ok> {
-        self.output.put_u8(v as u8);
+        self.output.put_i8(v);
         Ok(())
     }
 
+    #[inline]
     fn serialize_i16(self, v: i16) -> Result<Self::Ok> {
-        self.output.put(&v.to_be_bytes()[..]);
+        self.output.put_i16(v);
 
         Ok(())
     }
 
+    #[inline]
     fn serialize_i32(self, v: i32) -> Result<Self::Ok> {
-        self.output.put(&v.to_be_bytes()[..]);
+        self.output.put_i32(v);
 
         Ok(())
     }
 
+    #[inline]
     fn serialize_i64(self, v: i64) -> Result<Self::Ok> {
-        self.output.put(&v.to_be_bytes()[..]);
+        self.output.put_i64(v);
 
         Ok(())
     }
 
+    #[inline]
     fn serialize_u8(self, v: u8) -> Result<Self::Ok> {
         self.output.put_u8(v);
         Ok(())
     }
 
+    #[inline]
     fn serialize_u16(self, v: u16) -> Result<Self::Ok> {
-        self.output.put(&v.to_be_bytes()[..]);
+        self.output.put_u16(v);
 
         Ok(())
     }
 
+    #[inline]
     fn serialize_u32(self, v: u32) -> Result<Self::Ok> {
-        self.output.put(&v.to_be_bytes()[..]);
+        self.output.put_u32(v);
 
         Ok(())
     }
 
+    #[inline]
     fn serialize_u64(self, v: u64) -> Result<Self::Ok> {
-        self.output.put(&v.to_be_bytes()[..]);
+        self.output.put_u64(v);
 
         Ok(())
     }
 
+    #[inline]
     fn serialize_f32(self, v: f32) -> Result<Self::Ok> {
-        self.output.put(&v.to_be_bytes()[..]);
+        self.output.put_f32(v);
 
         Ok(())
     }
 
+    #[inline]
     fn serialize_f64(self, v: f64) -> Result<Self::Ok> {
-        self.output.put(&v.to_be_bytes()[..]);
+        self.output.put_f64(v);
 
         Ok(())
     }
 
+    #[inline]
     fn serialize_char(self, v: char) -> Result<Self::Ok> {
-        self.serialize_str(&v.to_string())
+        let mut buf = [0u8; 4];
+        self.serialize_str(v.encode_utf8(&mut buf))
     }
 
+    #[inline]
     fn serialize_str(self, v: &str) -> Result<Self::Ok> {
-        self.output.put(v.as_bytes());
+        self.output.put_slice(v.as_bytes());
 
         Ok(())
     }
 
+    #[inline]
     fn serialize_bytes(self, v: &[u8]) -> Result<Self::Ok> {
-        self.output.put(v);
+        self.output.put_slice(v);
 
         Ok(())
     }
 
+    #[inline]
     fn serialize_none(self) -> Result<Self::Ok> {
         self.serialize_unit()
     }
 
+    #[inline]
     fn serialize_some<T>(self, value: &T) -> Result<Self::Ok>
     where
         T: serde::Serialize + ?Sized,
@@ -143,24 +160,34 @@ where
     }
 
     // Do nothing
+    #[inline]
     fn serialize_unit(self) -> Result<Self::Ok> {
         Ok(())
     }
 
+    #[inline]
     fn serialize_unit_struct(self, _name: &'static str) -> Result<Self::Ok> {
         self.serialize_unit()
     }
 
+    #[inline]
     fn serialize_unit_variant(
         self,
         _name: &'static str,
         _variant_index: u32,
         variant: &'static str,
     ) -> Result<Self::Ok> {
-        variant.serialize(&mut *self)
+        let bytes = variant.as_bytes();
+        if bytes.len() == 1 {
+            self.output.put_u8(bytes[0]);
+            Ok(())
+        } else {
+            self.serialize_str(variant)
+        }
     }
 
     // serialize only contained value
+    #[inline]
     fn serialize_newtype_struct<T>(self, _name: &'static str, value: &T) -> Result<Self::Ok>
     where
         T: serde::Serialize + ?Sized,
@@ -169,6 +196,7 @@ where
     }
 
     // serialize variant name and contained value
+    #[inline]
     fn serialize_newtype_variant<T>(
         self,
         _name: &'static str,
@@ -179,21 +207,29 @@ where
     where
         T: serde::Serialize + ?Sized,
     {
-        variant.serialize(&mut *self)?;
+        let bytes = variant.as_bytes();
+        if bytes.len() == 1 {
+            self.output.put_u8(bytes[0]);
+        } else {
+            self.output.put_slice(bytes);
+        }
         value.serialize(&mut *self)
     }
 
     // ignore length
+    #[inline]
     fn serialize_seq(self, _len: Option<usize>) -> Result<Self::SerializeSeq> {
         Ok(self)
     }
 
     // same as seq
+    #[inline]
     fn serialize_tuple(self, len: usize) -> Result<Self::SerializeTuple> {
         self.serialize_seq(Some(len))
     }
 
     // same as seq
+    #[inline]
     fn serialize_tuple_struct(
         self,
         _name: &'static str,
@@ -202,6 +238,7 @@ where
         self.serialize_seq(Some(len))
     }
 
+    #[inline]
     fn serialize_tuple_variant(
         self,
         _name: &'static str,
@@ -213,6 +250,7 @@ where
         self.serialize_seq(Some(len))
     }
 
+    #[inline]
     fn serialize_struct_variant(
         self,
         _name: &'static str,
@@ -224,12 +262,14 @@ where
         self.serialize_seq(Some(len))
     }
 
+    #[inline]
     fn serialize_struct(self, _name: &'static str, len: usize) -> Result<Self::SerializeStruct> {
         self.serialize_seq(Some(len))
     }
 
     // map is mainly for AMQP field-table, implicitly serailize length as `u32`
     // if to skip serailizing length, one can implement `Serialize` by passing `None` to `len`
+    #[inline]
     fn serialize_map(self, len: Option<usize>) -> Result<Self::SerializeMap> {
         let start = self.output.len();
         if len.is_none() {
@@ -252,6 +292,7 @@ where
 
     type Error = Error;
 
+    #[inline]
     fn serialize_element<T>(&mut self, value: &T) -> Result<()>
     where
         T: Serialize + ?Sized,
@@ -259,6 +300,7 @@ where
         value.serialize(&mut **self)
     }
 
+    #[inline]
     fn end(self) -> Result<Self::Ok> {
         Ok(())
     }
@@ -270,6 +312,7 @@ where
     type Ok = ();
     type Error = Error;
 
+    #[inline]
     fn serialize_element<T>(&mut self, value: &T) -> Result<()>
     where
         T: ?Sized + Serialize,
@@ -277,6 +320,7 @@ where
         value.serialize(&mut **self)
     }
 
+    #[inline]
     fn end(self) -> Result<()> {
         Ok(())
     }
@@ -288,6 +332,7 @@ where
     type Ok = ();
     type Error = Error;
 
+    #[inline]
     fn serialize_field<T>(&mut self, value: &T) -> Result<()>
     where
         T: ?Sized + Serialize,
@@ -295,6 +340,7 @@ where
         value.serialize(&mut **self)
     }
 
+    #[inline]
     fn end(self) -> Result<()> {
         Ok(())
     }
@@ -306,6 +352,7 @@ where
     type Ok = ();
     type Error = Error;
 
+    #[inline]
     fn serialize_field<T>(&mut self, value: &T) -> Result<()>
     where
         T: ?Sized + Serialize,
@@ -313,6 +360,7 @@ where
         value.serialize(&mut **self)
     }
 
+    #[inline]
     fn end(self) -> Result<()> {
         Ok(())
     }
@@ -332,6 +380,7 @@ where
     type Error = Error;
 
     // The Serde data model allows map keys to be any serializable type.
+    #[inline]
     fn serialize_key<T>(&mut self, key: &T) -> Result<()>
     where
         T: ?Sized + Serialize,
@@ -339,6 +388,7 @@ where
         key.serialize(&mut *self.ser)
     }
 
+    #[inline]
     fn serialize_value<T>(&mut self, value: &T) -> Result<()>
     where
         T: ?Sized + Serialize,
@@ -346,13 +396,13 @@ where
         value.serialize(&mut *self.ser)
     }
 
+    #[inline]
     fn end(self) -> Result<()> {
         // first 4 bytes are reserved for length
         if !self.is_len_known {
             let len: u32 = (self.ser.output.len() - self.start - 4) as u32;
 
-            self.ser.output[self.start..self.start + 4]
-                .copy_from_slice(&len.to_be_bytes());
+            self.ser.output[self.start..self.start + 4].copy_from_slice(&len.to_be_bytes());
         }
         Ok(())
     }
@@ -365,6 +415,7 @@ where
     type Ok = ();
     type Error = Error;
 
+    #[inline]
     fn serialize_field<T>(&mut self, _key: &'static str, value: &T) -> Result<()>
     where
         T: ?Sized + Serialize,
@@ -372,6 +423,7 @@ where
         value.serialize(&mut **self)
     }
 
+    #[inline]
     fn end(self) -> Result<()> {
         Ok(())
     }
@@ -384,6 +436,7 @@ where
     type Ok = ();
     type Error = Error;
 
+    #[inline]
     fn serialize_field<T>(&mut self, _key: &'static str, value: &T) -> Result<()>
     where
         T: ?Sized + Serialize,
@@ -391,6 +444,7 @@ where
         value.serialize(&mut **self)
     }
 
+    #[inline]
     fn end(self) -> Result<()> {
         Ok(())
     }
@@ -621,5 +675,23 @@ mod test {
             b'k', b'e', b'y', b'4', b'v', b'a', b'l', b'u', b'e', b'4', // fourth entry
         ];
         assert_eq!(expected, result);
+    }
+
+    #[test]
+    fn test_serialize_char_utf8_widths_and_multibyte_variants() {
+        #[derive(Serialize)]
+        enum Multi {
+            UnitTag,
+            ValTag(u16),
+        }
+
+        // 1-, 2-, 3-, and 4-byte UTF-8 chars
+        let chars = ('A', 'é', '€', '🦀');
+        let bytes = to_bytes(&chars).unwrap();
+        assert_eq!(bytes, "Aé€🦀".as_bytes());
+
+        // multi-byte unit and newtype variants
+        assert_eq!(to_bytes(&Multi::UnitTag).unwrap(), b"UnitTag");
+        assert_eq!(to_bytes(&Multi::ValTag(0x1234)).unwrap(), b"ValTag\x12\x34");
     }
 }

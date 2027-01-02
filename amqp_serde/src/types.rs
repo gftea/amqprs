@@ -3,7 +3,10 @@
 //! See [RabbitMQ's Definition](https://github.com/rabbitmq/rabbitmq-codegen/blob/main/amqp-rabbitmq-0.9.1.json).
 //!
 //! See [RabbitMQ errata](https://www.rabbitmq.com/amqp-0-9-1-errata.html)
-use serde::{Deserialize, Serialize};
+use serde::{
+    de::{self, EnumAccess, VariantAccess, Visitor},
+    Deserialize, Serialize,
+};
 use std::{
     collections::HashMap,
     convert::TryFrom,
@@ -254,7 +257,7 @@ impl fmt::Display for FieldArray {
 /// // convert into `bool`
 /// let y: bool = x.try_into().unwrap();
 /// ```
-#[derive(Serialize, Deserialize, PartialEq, Debug, Clone)]
+#[derive(Serialize, PartialEq, Debug, Clone)]
 #[allow(non_camel_case_types)]
 pub enum FieldValue {
     t(Boolean),
@@ -277,6 +280,181 @@ pub enum FieldValue {
     F(FieldTable),
     V,
     x(ByteArray), // RabbitMQ only
+}
+
+impl<'de> Deserialize<'de> for FieldValue {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        const VARIANTS: &[&str] = &[
+            "t", "b", "B", "s", "u", "I", "i", "l", "f", "d", "D", "S", "A", "T", "F", "V", "x",
+        ];
+
+        enum FieldTag {
+            Bool,
+            I8,
+            U8,
+            I16,
+            U16,
+            I32,
+            U32,
+            I64,
+            F32,
+            F64,
+            Decimal,
+            LongStr,
+            Array,
+            Timestamp,
+            Table,
+            Void,
+            ByteArray,
+        }
+
+        struct TagVisitor;
+
+        impl<'de> Visitor<'de> for TagVisitor {
+            type Value = FieldTag;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("variant identifier")
+            }
+
+            #[inline]
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                let bytes = v.as_bytes();
+                if bytes.len() == 1 {
+                    match bytes[0] {
+                        b't' => Ok(FieldTag::Bool),
+                        b'b' => Ok(FieldTag::I8),
+                        b'B' => Ok(FieldTag::U8),
+                        b's' => Ok(FieldTag::I16),
+                        b'u' => Ok(FieldTag::U16),
+                        b'I' => Ok(FieldTag::I32),
+                        b'i' => Ok(FieldTag::U32),
+                        b'l' => Ok(FieldTag::I64),
+                        b'f' => Ok(FieldTag::F32),
+                        b'd' => Ok(FieldTag::F64),
+                        b'D' => Ok(FieldTag::Decimal),
+                        b'S' => Ok(FieldTag::LongStr),
+                        b'A' => Ok(FieldTag::Array),
+                        b'T' => Ok(FieldTag::Timestamp),
+                        b'F' => Ok(FieldTag::Table),
+                        b'V' => Ok(FieldTag::Void),
+                        b'x' => Ok(FieldTag::ByteArray),
+                        _ => Err(E::unknown_variant(v, VARIANTS)),
+                    }
+                } else {
+                    Err(E::unknown_variant(v, VARIANTS))
+                }
+            }
+
+            #[inline]
+            fn visit_bytes<E: de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
+                if v.len() == 1 {
+                    match v[0] {
+                        b't' => Ok(FieldTag::Bool),
+                        b'b' => Ok(FieldTag::I8),
+                        b'B' => Ok(FieldTag::U8),
+                        b's' => Ok(FieldTag::I16),
+                        b'u' => Ok(FieldTag::U16),
+                        b'I' => Ok(FieldTag::I32),
+                        b'i' => Ok(FieldTag::U32),
+                        b'l' => Ok(FieldTag::I64),
+                        b'f' => Ok(FieldTag::F32),
+                        b'd' => Ok(FieldTag::F64),
+                        b'D' => Ok(FieldTag::Decimal),
+                        b'S' => Ok(FieldTag::LongStr),
+                        b'A' => Ok(FieldTag::Array),
+                        b'T' => Ok(FieldTag::Timestamp),
+                        b'F' => Ok(FieldTag::Table),
+                        b'V' => Ok(FieldTag::Void),
+                        b'x' => Ok(FieldTag::ByteArray),
+                        _ => {
+                            let s = std::str::from_utf8(v).unwrap_or("\u{fffd}");
+                            Err(E::unknown_variant(s, VARIANTS))
+                        }
+                    }
+                } else {
+                    let s = std::str::from_utf8(v).unwrap_or("\u{fffd}");
+                    Err(E::unknown_variant(s, VARIANTS))
+                }
+            }
+
+            #[inline]
+            fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                match v {
+                    0 => Ok(FieldTag::Bool),
+                    1 => Ok(FieldTag::I8),
+                    2 => Ok(FieldTag::U8),
+                    3 => Ok(FieldTag::I16),
+                    4 => Ok(FieldTag::U16),
+                    5 => Ok(FieldTag::I32),
+                    6 => Ok(FieldTag::U32),
+                    7 => Ok(FieldTag::I64),
+                    8 => Ok(FieldTag::F32),
+                    9 => Ok(FieldTag::F64),
+                    10 => Ok(FieldTag::Decimal),
+                    11 => Ok(FieldTag::LongStr),
+                    12 => Ok(FieldTag::Array),
+                    13 => Ok(FieldTag::Timestamp),
+                    14 => Ok(FieldTag::Table),
+                    15 => Ok(FieldTag::Void),
+                    16 => Ok(FieldTag::ByteArray),
+                    _ => Err(E::invalid_value(
+                        de::Unexpected::Unsigned(v),
+                        &"variant index 0 <= i < 17",
+                    )),
+                }
+            }
+        }
+
+        impl<'de> Deserialize<'de> for FieldTag {
+            #[inline]
+            fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                deserializer.deserialize_identifier(TagVisitor)
+            }
+        }
+
+        struct FieldValueVisitor;
+
+        impl<'de> Visitor<'de> for FieldValueVisitor {
+            type Value = FieldValue;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("enum FieldValue")
+            }
+
+            #[inline]
+            fn visit_enum<A: EnumAccess<'de>>(self, data: A) -> Result<Self::Value, A::Error> {
+                let (tag, variant) = data.variant::<FieldTag>()?;
+                match tag {
+                    FieldTag::Bool => Ok(FieldValue::t(variant.newtype_variant()?)),
+                    FieldTag::I8 => Ok(FieldValue::b(variant.newtype_variant()?)),
+                    FieldTag::U8 => Ok(FieldValue::B(variant.newtype_variant()?)),
+                    FieldTag::I16 => Ok(FieldValue::s(variant.newtype_variant()?)),
+                    FieldTag::U16 => Ok(FieldValue::u(variant.newtype_variant()?)),
+                    FieldTag::I32 => Ok(FieldValue::I(variant.newtype_variant()?)),
+                    FieldTag::U32 => Ok(FieldValue::i(variant.newtype_variant()?)),
+                    FieldTag::I64 => Ok(FieldValue::l(variant.newtype_variant()?)),
+                    FieldTag::F32 => Ok(FieldValue::f(variant.newtype_variant()?)),
+                    FieldTag::F64 => Ok(FieldValue::d(variant.newtype_variant()?)),
+                    FieldTag::Decimal => Ok(FieldValue::D(variant.newtype_variant()?)),
+                    FieldTag::LongStr => Ok(FieldValue::S(variant.newtype_variant()?)),
+                    FieldTag::Array => Ok(FieldValue::A(variant.newtype_variant()?)),
+                    FieldTag::Timestamp => Ok(FieldValue::T(variant.newtype_variant()?)),
+                    FieldTag::Table => Ok(FieldValue::F(variant.newtype_variant()?)),
+                    FieldTag::Void => {
+                        variant.unit_variant()?;
+                        Ok(FieldValue::V)
+                    }
+                    FieldTag::ByteArray => Ok(FieldValue::x(variant.newtype_variant()?)),
+                }
+            }
+        }
+
+        deserializer.deserialize_enum("FieldValue", VARIANTS, FieldValueVisitor)
+    }
 }
 
 impl FieldValue {

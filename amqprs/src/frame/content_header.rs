@@ -2,7 +2,7 @@ use std::fmt;
 
 use crate::{DELIVERY_MODE_PERSISTENT, DELIVERY_MODE_TRANSIENT};
 use amqp_serde::types::{FieldTable, LongLongUint, Octect, ShortStr, ShortUint, TimeStamp};
-use serde::{de::Visitor, Deserialize, Serialize};
+use serde::{de::Visitor, ser::SerializeStruct, Deserialize, Serialize};
 
 use super::Frame;
 
@@ -51,7 +51,7 @@ pub struct ContentHeaderCommon {
 ///     .with_app_id("app1")
 ///     .finish();
 /// ```
-#[derive(Debug, Serialize, Default, Clone)]
+#[derive(Debug, Default, Clone)]
 pub struct BasicProperties {
     // property flags bits are included in order to
     // manage the value according to optional property
@@ -488,6 +488,65 @@ impl BasicProperties {
     }
 }
 
+impl Serialize for BasicProperties {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        let mut s = serializer.serialize_struct("BasicProperties", 15)?;
+        s.serialize_field("property_flags", &self.property_flags)?;
+        let f0 = self.property_flags[0];
+        let f1 = self.property_flags[1];
+        if f0 != 0 {
+            if (f0 & (1 << 7)) != 0 {
+                s.serialize_field("content_type", &self.content_type)?;
+            }
+            if (f0 & (1 << 6)) != 0 {
+                s.serialize_field("content_encoding", &self.content_encoding)?;
+            }
+            if (f0 & (1 << 5)) != 0 {
+                s.serialize_field("headers", &self.headers)?;
+            }
+            if (f0 & (1 << 4)) != 0 {
+                s.serialize_field("delivery_mode", &self.delivery_mode)?;
+            }
+            if (f0 & (1 << 3)) != 0 {
+                s.serialize_field("priority", &self.priority)?;
+            }
+            if (f0 & (1 << 2)) != 0 {
+                s.serialize_field("correlation_id", &self.correlation_id)?;
+            }
+            if (f0 & (1 << 1)) != 0 {
+                s.serialize_field("reply_to", &self.reply_to)?;
+            }
+            if (f0 & (1 << 0)) != 0 {
+                s.serialize_field("expiration", &self.expiration)?;
+            }
+        }
+        if f1 != 0 {
+            if (f1 & (1 << 7)) != 0 {
+                s.serialize_field("message_id", &self.message_id)?;
+            }
+            if (f1 & (1 << 6)) != 0 {
+                s.serialize_field("timestamp", &self.timestamp)?;
+            }
+            if (f1 & (1 << 5)) != 0 {
+                s.serialize_field("message_type", &self.message_type)?;
+            }
+            if (f1 & (1 << 4)) != 0 {
+                s.serialize_field("user_id", &self.user_id)?;
+            }
+            if (f1 & (1 << 3)) != 0 {
+                s.serialize_field("app_id", &self.app_id)?;
+            }
+            if (f1 & (1 << 2)) != 0 {
+                s.serialize_field("cluster_id", &self.cluster_id)?;
+            }
+        }
+        s.end()
+    }
+}
+
 impl<'de> Deserialize<'de> for BasicProperties {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
@@ -526,6 +585,9 @@ impl<'de> Deserialize<'de> for BasicProperties {
                 let flags: [Octect; 2] = seq
                     .next_element()?
                     .ok_or_else(|| serde::de::Error::invalid_length(0, &self))?;
+                if flags == [0, 0] {
+                    return Ok(BasicProperties::default());
+                }
                 let mut basic_properties = BasicProperties {
                     property_flags: flags,
                     content_type: None,
@@ -543,76 +605,80 @@ impl<'de> Deserialize<'de> for BasicProperties {
                     app_id: None,
                     cluster_id: None,
                 };
-                if (flags[0] & (1 << 7)) != 0 {
-                    basic_properties.content_type = seq
-                        .next_element()?
-                        .ok_or_else(|| serde::de::Error::invalid_length(1, &self))?;
-                }
-                if (flags[0] & (1 << 6)) != 0 {
-                    basic_properties.content_encoding = seq
-                        .next_element()?
-                        .ok_or_else(|| serde::de::Error::invalid_length(2, &self))?;
-                }
-                if (flags[0] & (1 << 5)) != 0 {
-                    basic_properties.headers = seq
-                        .next_element()?
-                        .ok_or_else(|| serde::de::Error::invalid_length(3, &self))?;
-                }
-                if (flags[0] & (1 << 4)) != 0 {
-                    basic_properties.delivery_mode = seq
-                        .next_element()?
-                        .ok_or_else(|| serde::de::Error::invalid_length(4, &self))?;
-                }
-                if (flags[0] & (1 << 3)) != 0 {
-                    basic_properties.priority = seq
-                        .next_element()?
-                        .ok_or_else(|| serde::de::Error::invalid_length(5, &self))?;
-                }
-                if (flags[0] & (1 << 2)) != 0 {
-                    basic_properties.correlation_id = seq
-                        .next_element()?
-                        .ok_or_else(|| serde::de::Error::invalid_length(6, &self))?;
-                }
-                if (flags[0] & (1 << 1)) != 0 {
-                    basic_properties.reply_to = seq
-                        .next_element()?
-                        .ok_or_else(|| serde::de::Error::invalid_length(7, &self))?;
-                }
-                if (flags[0] & (1 << 0)) != 0 {
-                    basic_properties.expiration = seq
-                        .next_element()?
-                        .ok_or_else(|| serde::de::Error::invalid_length(8, &self))?;
+                if flags[0] != 0 {
+                    if (flags[0] & (1 << 7)) != 0 {
+                        basic_properties.content_type = seq
+                            .next_element()?
+                            .ok_or_else(|| serde::de::Error::invalid_length(1, &self))?;
+                    }
+                    if (flags[0] & (1 << 6)) != 0 {
+                        basic_properties.content_encoding = seq
+                            .next_element()?
+                            .ok_or_else(|| serde::de::Error::invalid_length(2, &self))?;
+                    }
+                    if (flags[0] & (1 << 5)) != 0 {
+                        basic_properties.headers = seq
+                            .next_element()?
+                            .ok_or_else(|| serde::de::Error::invalid_length(3, &self))?;
+                    }
+                    if (flags[0] & (1 << 4)) != 0 {
+                        basic_properties.delivery_mode = seq
+                            .next_element()?
+                            .ok_or_else(|| serde::de::Error::invalid_length(4, &self))?;
+                    }
+                    if (flags[0] & (1 << 3)) != 0 {
+                        basic_properties.priority = seq
+                            .next_element()?
+                            .ok_or_else(|| serde::de::Error::invalid_length(5, &self))?;
+                    }
+                    if (flags[0] & (1 << 2)) != 0 {
+                        basic_properties.correlation_id = seq
+                            .next_element()?
+                            .ok_or_else(|| serde::de::Error::invalid_length(6, &self))?;
+                    }
+                    if (flags[0] & (1 << 1)) != 0 {
+                        basic_properties.reply_to = seq
+                            .next_element()?
+                            .ok_or_else(|| serde::de::Error::invalid_length(7, &self))?;
+                    }
+                    if (flags[0] & (1 << 0)) != 0 {
+                        basic_properties.expiration = seq
+                            .next_element()?
+                            .ok_or_else(|| serde::de::Error::invalid_length(8, &self))?;
+                    }
                 }
                 // 2nd byte of flags
-                if (flags[1] & (1 << 7)) != 0 {
-                    basic_properties.message_id = seq
-                        .next_element()?
-                        .ok_or_else(|| serde::de::Error::invalid_length(9, &self))?;
-                }
-                if (flags[1] & (1 << 6)) != 0 {
-                    basic_properties.timestamp = seq
-                        .next_element()?
-                        .ok_or_else(|| serde::de::Error::invalid_length(10, &self))?;
-                }
-                if (flags[1] & (1 << 5)) != 0 {
-                    basic_properties.message_type = seq
-                        .next_element()?
-                        .ok_or_else(|| serde::de::Error::invalid_length(11, &self))?;
-                }
-                if (flags[1] & (1 << 4)) != 0 {
-                    basic_properties.user_id = seq
-                        .next_element()?
-                        .ok_or_else(|| serde::de::Error::invalid_length(12, &self))?;
-                }
-                if (flags[1] & (1 << 3)) != 0 {
-                    basic_properties.app_id = seq
-                        .next_element()?
-                        .ok_or_else(|| serde::de::Error::invalid_length(13, &self))?;
-                }
-                if (flags[1] & (1 << 2)) != 0 {
-                    basic_properties.cluster_id = seq
-                        .next_element()?
-                        .ok_or_else(|| serde::de::Error::invalid_length(14, &self))?;
+                if flags[1] != 0 {
+                    if (flags[1] & (1 << 7)) != 0 {
+                        basic_properties.message_id = seq
+                            .next_element()?
+                            .ok_or_else(|| serde::de::Error::invalid_length(9, &self))?;
+                    }
+                    if (flags[1] & (1 << 6)) != 0 {
+                        basic_properties.timestamp = seq
+                            .next_element()?
+                            .ok_or_else(|| serde::de::Error::invalid_length(10, &self))?;
+                    }
+                    if (flags[1] & (1 << 5)) != 0 {
+                        basic_properties.message_type = seq
+                            .next_element()?
+                            .ok_or_else(|| serde::de::Error::invalid_length(11, &self))?;
+                    }
+                    if (flags[1] & (1 << 4)) != 0 {
+                        basic_properties.user_id = seq
+                            .next_element()?
+                            .ok_or_else(|| serde::de::Error::invalid_length(12, &self))?;
+                    }
+                    if (flags[1] & (1 << 3)) != 0 {
+                        basic_properties.app_id = seq
+                            .next_element()?
+                            .ok_or_else(|| serde::de::Error::invalid_length(13, &self))?;
+                    }
+                    if (flags[1] & (1 << 2)) != 0 {
+                        basic_properties.cluster_id = seq
+                            .next_element()?
+                            .ok_or_else(|| serde::de::Error::invalid_length(14, &self))?;
+                    }
                 }
 
                 Ok(basic_properties)
@@ -725,5 +791,89 @@ mod tests {
 
         props.with_timestamp(1674404425);
         assert_eq!([0xC8, 0xC8], props.property_flags);
+    }
+
+    #[test]
+    fn test_basic_properties_serde_roundtrip_all_flag_groups() {
+        use amqp_serde::{from_bytes, to_bytes};
+
+        // Empty flags [0, 0]
+        let empty = BasicProperties::default();
+        let wire_empty = to_bytes(&empty).unwrap();
+        assert_eq!(wire_empty, vec![0x00, 0x00]);
+        let dec_empty: BasicProperties = from_bytes(&wire_empty).unwrap();
+        assert_eq!(dec_empty.property_flags, [0x00, 0x00]);
+        assert!(dec_empty.content_type().is_none());
+        assert!(dec_empty.cluster_id().is_none());
+
+        // Byte 0 only
+        let b0 = BasicProperties::default()
+            .with_content_type("text/plain")
+            .with_priority(5)
+            .finish();
+        let wire_b0 = to_bytes(&b0).unwrap();
+        let dec_b0: BasicProperties = from_bytes(&wire_b0).unwrap();
+        assert_eq!(dec_b0.property_flags, b0.property_flags);
+        assert_eq!(
+            dec_b0.content_type().map(String::as_str),
+            Some("text/plain")
+        );
+        assert_eq!(dec_b0.priority(), Some(5));
+        assert!(dec_b0.timestamp().is_none());
+
+        // Byte 1 only
+        let b1 = BasicProperties::default()
+            .with_timestamp(1_735_800_000)
+            .with_cluster_id("c1")
+            .finish();
+        let wire_b1 = to_bytes(&b1).unwrap();
+        let dec_b1: BasicProperties = from_bytes(&wire_b1).unwrap();
+        assert_eq!(dec_b1.property_flags, b1.property_flags);
+        assert_eq!(dec_b1.timestamp(), Some(1_735_800_000));
+        assert_eq!(dec_b1.cluster_id().map(String::as_str), Some("c1"));
+        assert!(dec_b1.content_type().is_none());
+
+        // All 14 fields set
+        let mut headers = FieldTable::new();
+        headers.insert("k".try_into().unwrap(), true.into());
+        let full = BasicProperties::new(
+            Some("application/json".to_owned()),
+            Some("gzip".to_owned()),
+            Some(headers.clone()),
+            Some(DELIVERY_MODE_TRANSIENT),
+            Some(9),
+            Some("corr".to_owned()),
+            Some("reply".to_owned()),
+            Some("60000".to_owned()),
+            Some("msg-1".to_owned()),
+            Some(1674404425),
+            Some("evt".to_owned()),
+            Some("usr".to_owned()),
+            Some("app".to_owned()),
+            Some("cls".to_owned()),
+        );
+        let wire_full = to_bytes(&full).unwrap();
+        let dec_full: BasicProperties = from_bytes(&wire_full).unwrap();
+        assert_eq!(dec_full.property_flags, [0xff, 0xfc]);
+        assert_eq!(
+            dec_full.content_type().map(String::as_str),
+            Some("application/json")
+        );
+        assert_eq!(
+            dec_full.content_encoding().map(String::as_str),
+            Some("gzip")
+        );
+        assert_eq!(dec_full.headers(), Some(&headers));
+        assert_eq!(dec_full.delivery_mode(), Some(DELIVERY_MODE_TRANSIENT));
+        assert_eq!(dec_full.priority(), Some(9));
+        assert_eq!(dec_full.correlation_id().map(String::as_str), Some("corr"));
+        assert_eq!(dec_full.reply_to().map(String::as_str), Some("reply"));
+        assert_eq!(dec_full.expiration().map(String::as_str), Some("60000"));
+        assert_eq!(dec_full.message_id().map(String::as_str), Some("msg-1"));
+        assert_eq!(dec_full.timestamp(), Some(1674404425));
+        assert_eq!(dec_full.message_type().map(String::as_str), Some("evt"));
+        assert_eq!(dec_full.user_id().map(String::as_str), Some("usr"));
+        assert_eq!(dec_full.app_id().map(String::as_str), Some("app"));
+        assert_eq!(dec_full.cluster_id().map(String::as_str), Some("cls"));
     }
 }

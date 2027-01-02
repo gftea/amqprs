@@ -1,6 +1,4 @@
-use crate::frame::{
-    ContentBody, Frame, FrameHeader, FRAME_CONTENT_BODY, FRAME_END, FRAME_HEADER_SIZE,
-};
+use crate::frame::{ContentBody, Frame, FRAME_CONTENT_BODY, FRAME_END, FRAME_HEADER_SIZE};
 
 use amqp_serde::{
     to_buffer,
@@ -8,10 +6,7 @@ use amqp_serde::{
 };
 use bytes::{Buf, BufMut, BytesMut};
 use serde::Serialize;
-use std::{
-    io::{self, Cursor},
-    pin::Pin,
-};
+use std::{io, pin::Pin};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf},
     net::TcpStream,
@@ -200,30 +195,22 @@ impl BufIoWriter {
         Ok(len)
     }
 
-    async fn serialize_frame_into_buffer(
-        &mut self,
-        channel: AmqpChannelId,
-        frame: Frame,
-    ) -> Result<()> {
+    fn serialize_frame_into_buffer(&mut self, channel: AmqpChannelId, frame: Frame) -> Result<()> {
         // there can be data unsent in buffer
         let start_index = self.buffer.len();
 
         // reserve bytes for frame header, which to be updated after encoding payload
-        let header = FrameHeader {
-            frame_type: frame.get_frame_type(),
-            channel,
-            payload_size: 0,
-        };
-        to_buffer(&header, &mut self.buffer).unwrap();
+        self.buffer.reserve(FRAME_HEADER_SIZE + 1);
+        self.buffer.put_u8(frame.get_frame_type());
+        self.buffer.put_u16(channel);
+        self.buffer.put_u32(0);
 
         // encode payload
         let payload_size = to_buffer(&frame, &mut self.buffer)?;
 
         // update frame's payload size
-        for (i, v) in (payload_size as u32).to_be_bytes().iter().enumerate() {
-            let p = self.buffer.get_mut(i + 3 + start_index).unwrap();
-            *p = *v;
-        }
+        self.buffer[start_index + 3..start_index + 7]
+            .copy_from_slice(&(payload_size as u32).to_be_bytes());
 
         // encode frame end byte
         self.buffer.put_u8(FRAME_END);
@@ -233,7 +220,7 @@ impl BufIoWriter {
     /// specific version for serialize content body frames
     /// because content body are raw bytes, we can write the body
     /// directly to buffer instead of serailizing
-    async fn serialize_content_body_into_buffer(
+    fn serialize_content_body_into_buffer(
         &mut self,
         channel: AmqpChannelId,
         body: ContentBody,
@@ -243,42 +230,61 @@ impl BufIoWriter {
             return Ok(());
         }
 
-        let mut cursor = Cursor::new(body.inner);
-        while cursor.has_remaining() {
-            // there can be data unsent in buffer
-            let start_index = self.buffer.len();
+        const FRAME_HEADER_AND_ENDER_SIZE: usize = FRAME_HEADER_SIZE + 1;
+        let max_payload = frame_max - FRAME_HEADER_AND_ENDER_SIZE;
+        let total_len = body.inner.len();
+        let num_frames = (total_len + max_payload - 1) / max_payload;
+        self.buffer
+            .reserve(total_len + num_frames * FRAME_HEADER_AND_ENDER_SIZE);
 
-            // reserve bytes for frame header, which to be updated after encoding payload
-            let header = FrameHeader {
-                frame_type: FRAME_CONTENT_BODY,
-                channel,
-                payload_size: 0,
-            };
-            to_buffer(&header, &mut self.buffer).unwrap();
-
-            // write body payload
-            const FRAME_HEADER_AND_ENDER_SIZE: usize = FRAME_HEADER_SIZE + 1;
-            let payload_size = if cursor.remaining() > (frame_max - FRAME_HEADER_AND_ENDER_SIZE) {
-                frame_max - FRAME_HEADER_AND_ENDER_SIZE
-            } else {
-                cursor.remaining()
-            };
-            let current = cursor.position() as usize;
-            self.buffer
-                .put(&cursor.get_ref()[current..current + payload_size]);
-            cursor.advance(payload_size);
-
-            // update frame's payload size
-            for (i, v) in (payload_size as u32).to_be_bytes().iter().enumerate() {
-                let p = self.buffer.get_mut(i + 3 + start_index).unwrap();
-                *p = *v;
-            }
-            // encode frame end byte
+        for chunk in body.inner.chunks(max_payload) {
+            self.buffer.put_u8(FRAME_CONTENT_BODY);
+            self.buffer.put_u16(channel);
+            self.buffer.put_u32(chunk.len() as u32);
+            self.buffer.put_slice(chunk);
             self.buffer.put_u8(FRAME_END);
         }
 
         Ok(())
     }
+
+    pub(crate) fn encode_frame(
+        &mut self,
+        channel: AmqpChannelId,
+        frame: Frame,
+        frame_max: LongUint,
+    ) -> Result<()> {
+        // TODO: tracing
+        #[cfg(feature = "traces")]
+        trace!("SENT on channel {}: {}", channel, frame);
+
+        if let Frame::PublishCombo(publish, content_header, content_body) = frame {
+            self.serialize_frame_into_buffer(channel, publish.into_frame())?;
+            self.serialize_frame_into_buffer(channel, content_header.into_frame())?;
+            self.serialize_content_body_into_buffer(channel, content_body, frame_max as usize)?;
+        } else {
+            self.serialize_frame_into_buffer(channel, frame)?;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub(crate) fn buffered_len(&self) -> usize {
+        self.buffer.len()
+    }
+
+    pub(crate) async fn flush(&mut self) -> Result<usize> {
+        let len = self.buffer.len();
+        if len == 0 {
+            return Ok(0);
+        }
+        // flush whole buffer
+        self.stream.write_all(&self.buffer).await?;
+        // discard sent data in write buffer
+        self.buffer.clear();
+        Ok(len)
+    }
+
     // write a AMQP frame over a specific channel
     pub async fn write_frame(
         &mut self,
@@ -286,28 +292,8 @@ impl BufIoWriter {
         frame: Frame,
         frame_max: LongUint,
     ) -> Result<usize> {
-        // TODO: tracing
-        #[cfg(feature = "traces")]
-        trace!("SENT on channel {}: {}", channel, frame);
-
-        if let Frame::PublishCombo(publish, content_header, content_body) = frame {
-            self.serialize_frame_into_buffer(channel, publish.into_frame())
-                .await?;
-            self.serialize_frame_into_buffer(channel, content_header.into_frame())
-                .await?;
-
-            self.serialize_content_body_into_buffer(channel, content_body, frame_max as usize)
-                .await?;
-        } else {
-            self.serialize_frame_into_buffer(channel, frame).await?;
-        }
-        // flush whole buffer
-        self.stream.write_all(&self.buffer).await?;
-
-        // discard sent data in write buffer
-        let len = self.buffer.len();
-        self.buffer.advance(len);
-        Ok(len)
+        self.encode_frame(channel, frame, frame_max)?;
+        self.flush().await
     }
 
     // // The socket connection will be shutdown if writer half is shutdown
@@ -335,6 +321,10 @@ impl BufIoReader {
             }
             None => Ok(None),
         }
+    }
+
+    pub(crate) fn try_decode_buffered(&mut self) -> Result<Option<ChannelFrame>> {
+        self.decode()
     }
 
     // Read a complete frame from socket connection, return channel id and decoded frame.
@@ -493,5 +483,87 @@ mod test {
 
         reader.close().await;
         writer.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_loopback_multi_frame_body_and_buffered_decode() {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+
+        let (client, server) = tokio::join!(SplitConnection::open(&addr), listener.accept());
+        let (_, mut client_writer) = client.unwrap().into_split();
+        let (server_stream, _) = server.unwrap();
+        let (rh, _wh) = tokio::io::split(super::SplitIoStream::from(server_stream));
+        let mut server_reader = super::BufIoReader {
+            stream: rh,
+            buffer: bytes::BytesMut::with_capacity(super::DEFAULT_IO_BUFFER_SIZE),
+        };
+
+        // Test multi-frame splitting at frame_max = 32 (max_payload = 24):
+        // sizes 0, 24 (exact 1 frame), 25 (2 frames: 24 + 1), and 55 (3 frames: 24 + 24 + 7).
+        let frame_max = 32u32;
+        let payloads: [Vec<u8>; 4] = [
+            vec![],
+            (0..24u8).collect(),
+            (0..25u8).collect(),
+            (0..55u8).collect(),
+        ];
+        for (idx, body) in payloads.iter().enumerate() {
+            let publish = Publish::new(
+                0,
+                "amq.topic".try_into().unwrap(),
+                format!("k.{idx}").try_into().unwrap(),
+            );
+            let header = ContentHeader::new(
+                ContentHeaderCommon {
+                    class: 60,
+                    weight: 0,
+                    body_size: body.len() as u64,
+                },
+                BasicProperties::default(),
+            );
+            let combo =
+                Frame::PublishCombo(publish, Box::new(header), ContentBody::new(body.clone()));
+            client_writer.encode_frame(1, combo, frame_max).unwrap();
+        }
+        let flushed = client_writer.flush().await.unwrap();
+        assert!(flushed > 0);
+        assert_eq!(client_writer.buffered_len(), 0);
+
+        // Read back all encoded frames and verify chunk sizes and reassembled payloads.
+        for body in &payloads {
+            let (ch, f) = server_reader.read_frame().await.unwrap();
+            assert_eq!(ch, 1);
+            assert!(matches!(f, Frame::Publish(..)));
+
+            let (ch, f) = server_reader.read_frame().await.unwrap();
+            assert_eq!(ch, 1);
+            let expected_size = match f {
+                Frame::ContentHeader(h) => h.common.body_size as usize,
+                other => panic!("expected ContentHeader, got {other}"),
+            };
+            assert_eq!(expected_size, body.len());
+
+            let mut collected = Vec::new();
+            while collected.len() < expected_size {
+                let (ch, f) = match server_reader.try_decode_buffered().unwrap() {
+                    Some(v) => v,
+                    None => server_reader.read_frame().await.unwrap(),
+                };
+                assert_eq!(ch, 1);
+                match f {
+                    Frame::ContentBody(b) => {
+                        assert!(b.inner.len() <= (frame_max as usize - FRAME_HEADER_SIZE - 1));
+                        collected.extend_from_slice(&b.inner);
+                    }
+                    other => panic!("expected ContentBody, got {other}"),
+                }
+            }
+            assert_eq!(&collected, body);
+        }
+
+        client_writer.close().await.unwrap();
     }
 }
