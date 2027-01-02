@@ -24,6 +24,9 @@ pub(crate) struct WriterHandler {
     amqp_connection: Connection,
 }
 
+/// Maximum buffered bytes coalesced from ready outgoing frames before flushing to the socket.
+const WRITE_COALESCE_LIMIT: usize = 64 * 1024;
+
 impl WriterHandler {
     pub fn new(
         stream: BufIoWriter,
@@ -42,8 +45,10 @@ impl WriterHandler {
     pub async fn run_until_shutdown(mut self, heartbeat: ShortUint) {
         // to take in acount network delay and congestion
         // heartbeat should be sent at a interval of timeout / 2
-        let interval: u64 = (heartbeat / 2).into();
-        let mut expiration = time::Instant::now() + time::Duration::from_secs(interval);
+        let interval = time::Duration::from_secs(u64::from(heartbeat / 2));
+        let frame_max = self.amqp_connection.frame_max();
+        let heartbeat_sleep = time::sleep(interval);
+        tokio::pin!(heartbeat_sleep);
 
         loop {
             tokio::select! {
@@ -54,27 +59,51 @@ impl WriterHandler {
                         None => break,
                         Some(v) => v,
                     };
-                    if let Err(err) = self.stream.write_frame(channel_id, frame, self.amqp_connection.frame_max()).await {
+                    if let Err(_err) = self.stream.encode_frame(channel_id, frame, frame_max) {
                         #[cfg(feature = "traces")]
-                        error!("failed to send frame over connection {}, cause: {}", self.amqp_connection, err);
+                        error!("failed to encode frame over connection {}, cause: {}", self.amqp_connection, _err);
                         break;
                     }
-                    expiration = time::Instant::now() + time::Duration::from_secs(interval);
+                    // Coalesce immediately available frames up to WRITE_COALESCE_LIMIT
+                    // without blocking when only a single frame is queued.
+                    let mut encode_failed = false;
+                    while self.stream.buffered_len() < WRITE_COALESCE_LIMIT {
+                        match self.outgoing_rx.try_recv() {
+                            Ok((next_channel, next_frame)) => {
+                                if let Err(_err) = self.stream.encode_frame(next_channel, next_frame, frame_max) {
+                                    #[cfg(feature = "traces")]
+                                    error!("failed to encode frame over connection {}, cause: {}", self.amqp_connection, _err);
+                                    encode_failed = true;
+                                    break;
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    if encode_failed {
+                        break;
+                    }
+                    if let Err(_err) = self.stream.flush().await {
+                        #[cfg(feature = "traces")]
+                        error!("failed to send frame over connection {}, cause: {}", self.amqp_connection, _err);
+                        break;
+                    }
+                    let expiration = time::Instant::now() + interval;
+                    heartbeat_sleep.as_mut().reset(expiration);
                     #[cfg(feature = "traces")]
                     trace!("connection {} heartbeat deadline is updated to {:?}", self.amqp_connection, expiration);
                 }
-                _ = time::sleep_until(expiration) => {
-                    if expiration <= time::Instant::now() {
-                        expiration = time::Instant::now() + time::Duration::from_secs(interval);
+                _ = &mut heartbeat_sleep => {
+                    let expiration = time::Instant::now() + interval;
+                    heartbeat_sleep.as_mut().reset(expiration);
 
-                        if let Err(err) = self.stream.write_frame(DEFAULT_CONN_CHANNEL, Frame::HeartBeat(HeartBeat), self.amqp_connection.frame_max()).await {
-                            #[cfg(feature = "traces")]
-                            error!("failed to send heartbeat over connection {}, cause: {}", self.amqp_connection, err);
-                            break;
-                        }
+                    if let Err(_err) = self.stream.write_frame(DEFAULT_CONN_CHANNEL, Frame::HeartBeat(HeartBeat), frame_max).await {
                         #[cfg(feature = "traces")]
-                        debug!("sent heartbeat over connection {}", self.amqp_connection,);
+                        error!("failed to send heartbeat over connection {}, cause: {}", self.amqp_connection, _err);
+                        break;
                     }
+                    #[cfg(feature = "traces")]
+                    debug!("sent heartbeat over connection {}", self.amqp_connection,);
                 }
                 _ = self.shutdown.recv() => {
                     #[cfg(feature = "traces")]
@@ -90,11 +119,11 @@ impl WriterHandler {
         }
         self.amqp_connection.set_is_open(false);
 
-        if let Err(err) = self.stream.close().await {
+        if let Err(_err) = self.stream.close().await {
             #[cfg(feature = "traces")]
             error!(
                 "failed to close i/o writer of connection {}, cause: {}",
-                self.amqp_connection, err
+                self.amqp_connection, _err
             );
         }
     }

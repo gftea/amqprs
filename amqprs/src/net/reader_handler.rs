@@ -223,10 +223,81 @@ impl ReaderHandler {
         }
     }
 
+    fn handle_conn_mgmt_command(&mut self, command: ConnManagementCommand) {
+        match command {
+            ConnManagementCommand::RegisterChannelResource(cmd) => {
+                let id = self
+                    .channel_manager
+                    .insert_resource(cmd.channel_id, cmd.resource);
+                cmd.acker
+                    .send(id)
+                    .expect("ack to command RegisterChannelResource must succeed");
+                #[cfg(feature = "traces")]
+                debug!(
+                    "register channel resource on connection {}",
+                    self.amqp_connection
+                );
+            }
+            ConnManagementCommand::DeregisterChannelResource(channel_id) => {
+                self.channel_manager.remove_resource(&channel_id);
+                #[cfg(feature = "traces")]
+                debug!(
+                    "deregister channel {} from connection {}",
+                    channel_id, self.amqp_connection
+                );
+            }
+            ConnManagementCommand::RegisterResponder(cmd) => {
+                self.channel_manager.insert_responder(
+                    &cmd.channel_id,
+                    cmd.method_header,
+                    cmd.responder,
+                );
+                // The API caller may cancel while registration is queued.
+                let _ = cmd.acker.send(());
+            }
+            ConnManagementCommand::RegisterConnectionCallback(cmd) => {
+                self.callback.replace(cmd.callback);
+                #[cfg(feature = "traces")]
+                debug!("callback registered on connection {}", self.amqp_connection);
+            }
+        }
+    }
+
+    async fn dispatch_received_frame(
+        &mut self,
+        channel_id: AmqpChannelId,
+        frame: Frame,
+    ) -> Result<bool, Error> {
+        let connection_method = channel_id == DEFAULT_CONN_CHANNEL
+            && matches!(&frame, Frame::Close(..) | Frame::CloseOk(..));
+        // Closing stops ordinary dispatch, not socket reads.
+        // In particular, a new notification callback must not
+        // prevent the close handshake from making progress.
+        if !self.amqp_connection.is_open() && !connection_method {
+            return Ok(false);
+        }
+        let connection_closed = channel_id == DEFAULT_CONN_CHANNEL
+            && match &frame {
+                Frame::CloseOk(..) => true,
+                // Crossed Close requests still need the peer's
+                // CloseOk for our own registered handshake.
+                Frame::Close(..) => !self
+                    .channel_manager
+                    .has_responder(&DEFAULT_CONN_CHANNEL, CloseOk::header()),
+                _ => false,
+            };
+        self.handle_frame(channel_id, frame).await?;
+        Ok(connection_closed)
+    }
+
     pub async fn run_until_shutdown(mut self, heartbeat: ShortUint) {
+        /// Maximum already-buffered frames drained per select wakeup before yielding to select!.
+        const MAX_BUFFERED_FRAMES_PER_POLL: usize = 64;
+
         // max interval to consider heartbeat is timeout
-        let max_interval: u64 = heartbeat.into();
-        let mut expiration = time::Instant::now() + time::Duration::from_secs(max_interval);
+        let max_interval = time::Duration::from_secs(u64::from(heartbeat));
+        let heartbeat_sleep = time::sleep(max_interval);
+        tokio::pin!(heartbeat_sleep);
         let mut is_network_failure = false;
         let mut heartbeat_miss = 0;
         loop {
@@ -249,98 +320,101 @@ impl ReaderHandler {
                         },
                         Some(v) => v,
                     };
-                    match command {
-                        ConnManagementCommand::RegisterChannelResource(cmd) => {
-                            let id = self.channel_manager.insert_resource(cmd.channel_id, cmd.resource);
-                            cmd.acker.send(id).expect("ack to command RegisterChannelResource must succeed");
-                            #[cfg(feature="traces")]
-                            debug!("register channel resource on connection {}", self.amqp_connection);
-
-                        },
-                        ConnManagementCommand::DeregisterChannelResource(channel_id) => {
-                            self.channel_manager.remove_resource(&channel_id);
-                            #[cfg(feature="traces")]
-                            debug!("deregister channel {} from connection {}", channel_id, self.amqp_connection);
-                        },
-                        ConnManagementCommand::RegisterResponder(cmd) => {
-                            self.channel_manager.insert_responder(&cmd.channel_id, cmd.method_header, cmd.responder);
-                            // The API caller may cancel while registration is queued.
-                            let _ = cmd.acker.send(());
-                        },
-                        ConnManagementCommand::RegisterConnectionCallback(cmd) => {
-                            self.callback.replace(cmd.callback);
-                            #[cfg(feature="traces")]
-                            debug!("callback registered on connection {}", self.amqp_connection);
-                        },
-                    }
+                    self.handle_conn_mgmt_command(command);
                 }
                 res = self.stream.read_frame() => {
-                    // any frame can be considered as heartbeat
-                    expiration = time::Instant::now() + time::Duration::from_secs(max_interval);
                     heartbeat_miss = 0;
-                    #[cfg(feature="traces")]
-                    trace!("server heartbeat deadline is updated to {:?}", expiration);
 
                     match res {
                         Ok((channel_id, frame)) => {
-                            let connection_method = channel_id == DEFAULT_CONN_CHANNEL
-                                && matches!(&frame, Frame::Close(..) | Frame::CloseOk(..));
-                            // Closing stops ordinary dispatch, not socket reads.
-                            // In particular, a new notification callback must not
-                            // prevent the close handshake from making progress.
-                            if !self.amqp_connection.is_open() && !connection_method {
-                                continue;
+                            match self.dispatch_received_frame(channel_id, frame).await {
+                                Ok(true) => {
+                                    #[cfg(feature="traces")]
+                                    info!("connection {} is closed, shutting down socket I/O handlers", self.amqp_connection);
+                                    break;
+                                }
+                                Ok(false) => {}
+                                Err(_err) => {
+                                    is_network_failure = true;
+                                    #[cfg(feature="traces")]
+                                    error!("socket will be closed due to error of handling frame, cause: {}", _err);
+                                    break;
+                                }
                             }
-                            let connection_closed = channel_id == DEFAULT_CONN_CHANNEL
-                                && match &frame {
-                                    Frame::CloseOk(..) => true,
-                                    // Crossed Close requests still need the peer's
-                                    // CloseOk for our own registered handshake.
-                                    Frame::Close(..) => !self.channel_manager.has_responder(
-                                        &DEFAULT_CONN_CHANNEL, CloseOk::header(),
-                                    ),
-                                    _ => false,
-                                };
-                            if let Err(err) = self.handle_frame(channel_id, frame).await {
-                                // notify network failure
-                                is_network_failure = true;
-                                #[cfg(feature="traces")]
-                                error!("socket will be closed due to error of handling frame, cause: {}", err);
+
+                            // Drain additional frames already buffered from the socket without
+                            // re-entering select! or refreshing the heartbeat timer per frame.
+                            let mut should_break = false;
+                            for _ in 0..MAX_BUFFERED_FRAMES_PER_POLL {
+                                if self.outgoing_tx.is_closed() {
+                                    is_network_failure = true;
+                                    should_break = true;
+                                    break;
+                                }
+                                while let Ok(cmd) = self.conn_mgmt_rx.try_recv() {
+                                    self.handle_conn_mgmt_command(cmd);
+                                }
+                                match self.stream.try_decode_buffered() {
+                                    Ok(Some((next_ch, next_frame))) => {
+                                        match self.dispatch_received_frame(next_ch, next_frame).await {
+                                            Ok(true) => {
+                                                #[cfg(feature="traces")]
+                                                info!("connection {} is closed, shutting down socket I/O handlers", self.amqp_connection);
+                                                should_break = true;
+                                                break;
+                                            }
+                                            Ok(false) => {}
+                                            Err(_err) => {
+                                                is_network_failure = true;
+                                                #[cfg(feature="traces")]
+                                                error!("socket will be closed due to error of handling frame, cause: {}", _err);
+                                                should_break = true;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    Ok(None) => break,
+                                    Err(_err) => {
+                                        is_network_failure = true;
+                                        #[cfg(feature="traces")]
+                                        error!("socket will be closed due to failure of reading frame, cause: {}", _err);
+                                        should_break = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if should_break {
                                 break;
                             }
-                            // normal close
-                            if connection_closed {
-                                #[cfg(feature="traces")]
-                                info!("connection {} is closed, shutting down socket I/O handlers", self.amqp_connection);
-                                break;
-                            }
+                            // any frame can be considered as heartbeat
+                            let expiration = time::Instant::now() + max_interval;
+                            heartbeat_sleep.as_mut().reset(expiration);
+                            #[cfg(feature="traces")]
+                            trace!("server heartbeat deadline is updated to {:?}", expiration);
                         },
-                        Err(err) => {
+                        Err(_err) => {
                             // notify network failure
                             is_network_failure = true;
                             #[cfg(feature="traces")]
-                            error!("socket will be closed due to failure of reading frame, cause: {}", err);
+                            error!("socket will be closed due to failure of reading frame, cause: {}", _err);
                             break;
                         },
                     }
                 }
-                _ = time::sleep_until(expiration) => {
-                    // heartbeat deadline is updated whenever any frame received
-                    // in normal case, expiration is always in the future due to received frame or heartbeats.
-                    if expiration <= time::Instant::now() {
-                        expiration = time::Instant::now() + time::Duration::from_secs(max_interval);
+                _ = &mut heartbeat_sleep => {
+                    let expiration = time::Instant::now() + max_interval;
+                    heartbeat_sleep.as_mut().reset(expiration);
 
-                        // should call self.io_failure_notify.notify_one();?
+                    // should call self.io_failure_notify.notify_one();?
+                    #[cfg(feature="traces")]
+                    warn!("missing heartbeat from server for {}: {heartbeat_miss}/{MAX_HEARTBEAT_MISS}", self.amqp_connection);
+                    heartbeat_miss += 1;
+                    if heartbeat_miss >= MAX_HEARTBEAT_MISS {
                         #[cfg(feature="traces")]
-                        warn!("missing heartbeat from server for {}: {heartbeat_miss}/{MAX_HEARTBEAT_MISS}", self.amqp_connection);
-                        heartbeat_miss += 1;
-                        if heartbeat_miss >= MAX_HEARTBEAT_MISS {
-                            #[cfg(feature="traces")]
-                            error!("heartbeat was missed `{heartbeat_miss}` times in a row, closing connection");
-                            // Shutdown connection due to heartbeat timeout
-                            is_network_failure = true;
-                            break;
-                        }
+                        error!("heartbeat was missed `{heartbeat_miss}` times in a row, closing connection");
+                        // Shutdown connection due to heartbeat timeout
+                        is_network_failure = true;
+                        break;
                     }
                 }
                 else => {

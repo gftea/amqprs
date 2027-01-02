@@ -16,7 +16,7 @@ use serde::de::{
 pub struct Deserializer<'de> {
     input: &'de [u8],
     last_parsed_len: Option<usize>,
-    cursor: usize,
+    initial_len: usize,
 }
 
 impl<'de> Deserializer<'de> {
@@ -25,12 +25,19 @@ impl<'de> Deserializer<'de> {
     // `serde_json::from_str(...)` while advanced use cases that require a
     // deserializer can make one with `serde_json::Deserializer::from_str(...)`.
 
+    #[inline]
     pub fn from_bytes(input: &'de [u8]) -> Self {
+        let initial_len = input.len();
         Deserializer {
             input,
             last_parsed_len: None,
-            cursor: 0,
+            initial_len,
         }
+    }
+
+    #[inline]
+    fn cursor(&self) -> usize {
+        self.initial_len - self.input.len()
     }
 }
 
@@ -54,24 +61,24 @@ where
 
 /////////////////////////////////////////////////////////////////////////////
 macro_rules! impl_inner {
-    ($self:ident, $typ:tt, $($index:literal),+) => {{
-        let size = std::mem::size_of::<$typ>();
+    ($self:ident, $typ:tt) => {{
+        const SIZE: usize = std::mem::size_of::<$typ>();
         $self.last_parsed_len = None;
-        $self.cursor += size;
-        if $self.input.len() < size {
+        if $self.input.len() < SIZE {
             Err(Error::Eof)
         } else {
-            let bytes = [$($self.input[$index],)+];
-            $self.input = &$self.input[size..];
+            let (head, rest) = $self.input.split_at(SIZE);
+            $self.input = rest;
+            let bytes: [u8; SIZE] = head.try_into().unwrap();
             Ok(<$typ>::from_be_bytes(bytes))
-        }}
-    };
+        }
+    }};
 }
 macro_rules! impl_parse_num {
-    ($func_name:ident, $typ:tt, $($index:literal),+) => {
+    ($func_name:ident, $typ:tt) => {
+        #[inline]
         fn $func_name(&mut self) -> Result<$typ> {
-            let res = impl_inner!(self, $typ, $($index),+);
-            res
+            impl_inner!(self, $typ)
         }
     };
 }
@@ -82,55 +89,46 @@ macro_rules! impl_parse_num {
 // functions from scratch. More complicated formats may wish to use a dedicated
 // parsing library to help implement their Serde deserializer.
 impl<'de> Deserializer<'de> {
-    // Look at the first byte in the input without consuming it.
-    fn peek_byte(&mut self) -> Result<u8> {
-        self.input.iter().next().copied().ok_or(Error::Eof)
-    }
-
     // Consume the first byte in the input.
+    #[inline]
     fn next_byte(&mut self) -> Result<u8> {
-        let v = self.peek_byte()?;
-        self.input = &self.input[1..];
-        self.cursor += 1;
+        let (&v, rest) = self.input.split_first().ok_or(Error::Eof)?;
+        self.input = rest;
         Ok(v)
     }
 
+    #[inline]
     fn parse_bool(&mut self) -> Result<bool> {
-        let v = self.next_byte()?;
-        if v > 0 {
-            Ok(true)
-        } else {
-            Ok(false)
-        }
+        Ok(self.next_byte()? > 0)
     }
 
-    impl_parse_num!(parse_i8, i8, 0);
-    impl_parse_num!(parse_i16, i16, 0, 1);
-    impl_parse_num!(parse_i32, i32, 0, 1, 2, 3);
-    impl_parse_num!(parse_i64, i64, 0, 1, 2, 3, 4, 5, 6, 7);
-    impl_parse_num!(parse_u16, u16, 0, 1);
-    impl_parse_num!(parse_u64, u64, 0, 1, 2, 3, 4, 5, 6, 7);
-    impl_parse_num!(parse_f32, f32, 0, 1, 2, 3);
-    impl_parse_num!(parse_f64, f64, 0, 1, 2, 3, 4, 5, 6, 7);
+    impl_parse_num!(parse_i8, i8);
+    impl_parse_num!(parse_i16, i16);
+    impl_parse_num!(parse_i32, i32);
+    impl_parse_num!(parse_i64, i64);
+    impl_parse_num!(parse_u16, u16);
+    impl_parse_num!(parse_u64, u64);
+    impl_parse_num!(parse_f32, f32);
+    impl_parse_num!(parse_f64, f64);
 
     // valid integer type as length for ShortStr
+    #[inline]
     fn parse_u8(&mut self) -> Result<u8> {
-        let res = impl_inner!(self, u8, 0);
-        if let Ok(v) = res {
-            self.last_parsed_len = Some(v as usize);
-        }
-        res
+        let (&v, rest) = self.input.split_first().ok_or(Error::Eof)?;
+        self.input = rest;
+        self.last_parsed_len = Some(v as usize);
+        Ok(v)
     }
 
     // valid interger type as length for LongStr
+    #[inline]
     fn parse_u32(&mut self) -> Result<u32> {
-        let res = impl_inner!(self, u32, 0, 1, 2, 3);
-        if let Ok(v) = res {
-            self.last_parsed_len = Some(v as usize);
-        }
-        res
+        let v = impl_inner!(self, u32)?;
+        self.last_parsed_len = Some(v as usize);
+        Ok(v)
     }
 
+    #[inline]
     fn get_parsed_length(&self) -> Result<usize> {
         match self.last_parsed_len {
             Some(len) if len <= u32::MAX as usize => {
@@ -144,22 +142,20 @@ impl<'de> Deserializer<'de> {
         }
     }
 
+    #[inline]
     fn parse_string(&mut self) -> Result<&'de str> {
         let len = self.get_parsed_length()?;
-        self.cursor += len;
-
-        let s = &self.input[..len];
-        self.input = &self.input[len..];
+        let (s, rest) = self.input.split_at(len);
+        self.input = rest;
         std::str::from_utf8(s)
             .map_err(|_| Error::Message(format!("len = {}, content = {:02X?}", len, s)))
     }
 
+    #[inline]
     fn next_bytes(&mut self) -> Result<&'de [u8]> {
         let len = self.get_parsed_length()?;
-        self.cursor += len;
-
-        let s = &self.input[..len];
-        self.input = &self.input[len..];
+        let (s, rest) = self.input.split_at(len);
+        self.input = rest;
         Ok(s)
     }
 }
@@ -191,6 +187,7 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
     // does not. In the `toml` crate, a Datetime in the input is deserialized by
     // mapping it to a Serde data model "struct" type with a special name and a
     // single field containing the Datetime represented as a string.
+    #[inline]
     fn deserialize_bool<V>(self, visitor: V) -> Result<V::Value>
     where
         V: Visitor<'de>,
@@ -200,6 +197,7 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
 
     // The `parse_signed` function is generic over the integer type `T` so here
     // it is invoked with `T=i8`. The next 8 methods are similar.
+    #[inline]
     fn deserialize_i8<V>(self, visitor: V) -> Result<V::Value>
     where
         V: Visitor<'de>,
@@ -207,6 +205,7 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
         visitor.visit_i8(self.parse_i8()?)
     }
 
+    #[inline]
     fn deserialize_i16<V>(self, visitor: V) -> Result<V::Value>
     where
         V: Visitor<'de>,
@@ -214,6 +213,7 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
         visitor.visit_i16(self.parse_i16()?)
     }
 
+    #[inline]
     fn deserialize_i32<V>(self, visitor: V) -> Result<V::Value>
     where
         V: Visitor<'de>,
@@ -221,6 +221,7 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
         visitor.visit_i32(self.parse_i32()?)
     }
 
+    #[inline]
     fn deserialize_i64<V>(self, visitor: V) -> Result<V::Value>
     where
         V: Visitor<'de>,
@@ -228,6 +229,7 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
         visitor.visit_i64(self.parse_i64()?)
     }
 
+    #[inline]
     fn deserialize_u8<V>(self, visitor: V) -> Result<V::Value>
     where
         V: Visitor<'de>,
@@ -235,6 +237,7 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
         visitor.visit_u8(self.parse_u8()?)
     }
 
+    #[inline]
     fn deserialize_u16<V>(self, visitor: V) -> Result<V::Value>
     where
         V: Visitor<'de>,
@@ -242,6 +245,7 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
         visitor.visit_u16(self.parse_u16()?)
     }
 
+    #[inline]
     fn deserialize_u32<V>(self, visitor: V) -> Result<V::Value>
     where
         V: Visitor<'de>,
@@ -249,6 +253,7 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
         visitor.visit_u32(self.parse_u32()?)
     }
 
+    #[inline]
     fn deserialize_u64<V>(self, visitor: V) -> Result<V::Value>
     where
         V: Visitor<'de>,
@@ -256,6 +261,7 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
         visitor.visit_u64(self.parse_u64()?)
     }
 
+    #[inline]
     fn deserialize_f32<V>(self, visitor: V) -> Result<V::Value>
     where
         V: Visitor<'de>,
@@ -264,6 +270,7 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
     }
 
     // Float parsing is stupidly hard.
+    #[inline]
     fn deserialize_f64<V>(self, visitor: V) -> Result<V::Value>
     where
         V: Visitor<'de>,
@@ -271,6 +278,7 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
         visitor.visit_f64(self.parse_f64()?)
     }
 
+    #[inline]
     fn deserialize_char<V>(self, visitor: V) -> Result<V::Value>
     where
         V: Visitor<'de>,
@@ -282,6 +290,7 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
 
     // Refer to the "Understanding deserializer lifetimes" page for information
     // about the three deserialization flavors of strings in Serde.
+    #[inline]
     fn deserialize_str<V>(self, visitor: V) -> Result<V::Value>
     where
         V: Visitor<'de>,
@@ -291,6 +300,7 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
         visitor.visit_borrowed_str(self.parse_string()?)
     }
 
+    #[inline]
     fn deserialize_string<V>(self, visitor: V) -> Result<V::Value>
     where
         V: Visitor<'de>,
@@ -301,6 +311,7 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
     }
 
     // no length input, so bytes expect length prefix
+    #[inline]
     fn deserialize_bytes<V>(self, visitor: V) -> Result<V::Value>
     where
         V: Visitor<'de>,
@@ -309,6 +320,7 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
     }
 
     // no length input, so expect length prefix
+    #[inline]
     fn deserialize_byte_buf<V>(self, visitor: V) -> Result<V::Value>
     where
         V: Visitor<'de>,
@@ -316,6 +328,7 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
         visitor.visit_byte_buf(self.next_bytes()?.to_owned())
     }
 
+    #[inline]
     fn deserialize_option<V>(self, visitor: V) -> Result<V::Value>
     where
         V: Visitor<'de>,
@@ -324,6 +337,7 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
     }
 
     // In Serde, unit means an anonymous value containing no data.
+    #[inline]
     fn deserialize_unit<V>(self, visitor: V) -> Result<V::Value>
     where
         V: Visitor<'de>,
@@ -332,6 +346,7 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
     }
 
     // Unit struct means a named value containing no data.
+    #[inline]
     fn deserialize_unit_struct<V>(self, _name: &'static str, visitor: V) -> Result<V::Value>
     where
         V: Visitor<'de>,
@@ -339,6 +354,7 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
         self.deserialize_unit(visitor)
     }
 
+    #[inline]
     fn deserialize_newtype_struct<V>(self, _name: &'static str, visitor: V) -> Result<V::Value>
     where
         V: Visitor<'de>,
@@ -347,24 +363,27 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
     }
 
     // no length input, so expect length prefix
+    #[inline]
     fn deserialize_seq<V>(self, visitor: V) -> Result<V::Value>
     where
         V: Visitor<'de>,
     {
         // should have a length parsed right before
         let len = self.get_parsed_length()?;
-        visitor.visit_seq(DataSequence::new(self, len))
+        visitor.visit_seq(ByteLenSequence::new(self, len))
     }
 
     // given length input, do not need length prefix in input data
+    #[inline]
     fn deserialize_tuple<V>(self, len: usize, visitor: V) -> Result<V::Value>
     where
         V: Visitor<'de>,
     {
-        visitor.visit_seq(DataSequence::new_struct(self, len))
+        visitor.visit_seq(StructSequence::new(self, len))
     }
 
     // given length input, do not need length prefix in input data
+    #[inline]
     fn deserialize_tuple_struct<V>(
         self,
         _name: &'static str,
@@ -374,12 +393,13 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
     where
         V: Visitor<'de>,
     {
-        visitor.visit_seq(DataSequence::new_struct(self, len))
+        visitor.visit_seq(StructSequence::new(self, len))
     }
 
     // Much like `deserialize_seq` but calls the visitors `visit_map` method
     // with a `MapAccess` implementation, rather than the visitor's `visit_seq`
     // method with a `SeqAccess` implementation.
+    #[inline]
     fn deserialize_map<V>(self, visitor: V) -> Result<V::Value>
     where
         V: Visitor<'de>,
@@ -387,10 +407,11 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
         // should have a length parsed right before
         // the length is number of bytes of the table, not the field-value pair
         let len = self.get_parsed_length()?;
-        visitor.visit_map(DataSequence::new(self, len))
+        visitor.visit_map(ByteLenSequence::new(self, len))
     }
 
     // length can be derived by fields
+    #[inline]
     fn deserialize_struct<V>(
         self,
         _name: &'static str,
@@ -400,9 +421,10 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
     where
         V: Visitor<'de>,
     {
-        visitor.visit_seq(DataSequence::new_struct(self, fields.len()))
+        visitor.visit_seq(StructSequence::new(self, fields.len()))
     }
 
+    #[inline]
     fn deserialize_enum<V>(
         self,
         _name: &'static str,
@@ -417,6 +439,7 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
 
     // An identifier in Serde is the type that identifies a field of a struct or
     // the variant of an enum.
+    #[inline]
     fn deserialize_identifier<V>(self, visitor: V) -> Result<V::Value>
     where
         V: Visitor<'de>,
@@ -443,88 +466,126 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
     }
 }
 
-// In order to handle commas correctly when deserializing a JSON array or map,
-// we need to track whether we are on the first element or past the first
-// element.
-struct DataSequence<'a, 'de: 'a> {
+struct StructSequence<'a, 'de: 'a> {
     de: &'a mut Deserializer<'de>,
-    len: usize,
-    is_struct: bool,
+    remaining: usize,
 }
 
-impl<'a, 'de> DataSequence<'a, 'de> {
-    fn new(de: &'a mut Deserializer<'de>, len: usize) -> Self {
-        DataSequence {
-            de,
-            len,
-            is_struct: false,
+impl<'a, 'de> StructSequence<'a, 'de> {
+    #[inline]
+    fn new(de: &'a mut Deserializer<'de>, remaining: usize) -> Self {
+        StructSequence { de, remaining }
+    }
+}
+
+impl<'de> SeqAccess<'de> for StructSequence<'_, 'de> {
+    type Error = Error;
+
+    #[inline]
+    fn next_element_seed<T>(&mut self, seed: T) -> Result<Option<T::Value>>
+    where
+        T: DeserializeSeed<'de>,
+    {
+        if self.remaining > 0 {
+            self.remaining -= 1;
+            seed.deserialize(&mut *self.de).map(Some)
+        } else {
+            Ok(None)
         }
     }
 
-    fn new_struct(de: &'a mut Deserializer<'de>, len: usize) -> Self {
-        DataSequence {
-            de,
-            len,
-            is_struct: true,
-        }
+    #[inline]
+    fn size_hint(&self) -> Option<usize> {
+        Some(self.remaining)
+    }
+}
+
+struct ByteLenSequence<'a, 'de: 'a> {
+    de: &'a mut Deserializer<'de>,
+    end_remaining: usize,
+}
+
+impl<'a, 'de> ByteLenSequence<'a, 'de> {
+    #[inline]
+    fn new(de: &'a mut Deserializer<'de>, len: usize) -> Self {
+        let end_remaining = de.input.len() - len;
+        ByteLenSequence { de, end_remaining }
     }
 }
 
 // `SeqAccess` is provided to the `Visitor` to give it the ability to iterate
 // through elements of the sequence.
-impl<'de> SeqAccess<'de> for DataSequence<'_, 'de> {
+impl<'de> SeqAccess<'de> for ByteLenSequence<'_, 'de> {
     type Error = Error;
 
+    #[inline]
     fn next_element_seed<T>(&mut self, seed: T) -> Result<Option<T::Value>>
     where
         T: DeserializeSeed<'de>,
     {
-        if self.len > 0 {
-            if self.is_struct {
-                self.len -= 1;
-                seed.deserialize(&mut *self.de).map(Some)
-            } else {
-                let start = self.de.cursor;
-                let res = seed.deserialize(&mut *self.de).map(Some);
-                let end = self.de.cursor;
-                self.len -= end - start;
-                res
+        if self.de.input.len() > self.end_remaining {
+            let val = seed.deserialize(&mut *self.de)?;
+            if self.de.input.len() < self.end_remaining {
+                return Err(Error::Syntax);
             }
+            Ok(Some(val))
         } else {
             Ok(None)
+        }
+    }
+
+    #[inline]
+    fn size_hint(&self) -> Option<usize> {
+        let rem = self.de.input.len().saturating_sub(self.end_remaining);
+        if rem == 0 {
+            Some(0)
+        } else {
+            Some((rem / 8).clamp(1, 64))
         }
     }
 }
 
 // `MapAccess` is provided to the `Visitor` to give it the ability to iterate
 // through entries of the map.
-impl<'de> MapAccess<'de> for DataSequence<'_, 'de> {
+impl<'de> MapAccess<'de> for ByteLenSequence<'_, 'de> {
     type Error = Error;
 
+    #[inline]
     fn next_key_seed<K>(&mut self, seed: K) -> Result<Option<K::Value>>
     where
         K: DeserializeSeed<'de>,
     {
-        if self.len > 0 {
-            let start = self.de.cursor;
-            let res = seed.deserialize(&mut *self.de).map(Some);
-            let end = self.de.cursor;
-            self.len -= end - start;
-            res
+        if self.de.input.len() > self.end_remaining {
+            let key = seed.deserialize(&mut *self.de)?;
+            if self.de.input.len() < self.end_remaining {
+                return Err(Error::Syntax);
+            }
+            Ok(Some(key))
         } else {
             Ok(None)
         }
     }
 
+    #[inline]
     fn next_value_seed<V>(&mut self, seed: V) -> Result<V::Value>
     where
         V: DeserializeSeed<'de>,
     {
-        let start = self.de.cursor;
-        let res = seed.deserialize(&mut *self.de);
-        let end = self.de.cursor;
-        self.len -= end - start;
-        res
+        let val = seed.deserialize(&mut *self.de)?;
+        if self.de.input.len() < self.end_remaining {
+            return Err(Error::Syntax);
+        }
+        Ok(val)
+    }
+
+    #[inline]
+    fn size_hint(&self) -> Option<usize> {
+        let rem = self.de.input.len().saturating_sub(self.end_remaining);
+        if rem == 0 {
+            Some(0)
+        } else {
+            Some((rem / 12).clamp(1, 64))
+        }
     }
 }
 
@@ -533,6 +594,7 @@ struct Enum<'a, 'de: 'a> {
 }
 
 impl<'a, 'de> Enum<'a, 'de> {
+    #[inline]
     fn new(de: &'a mut Deserializer<'de>) -> Self {
         Enum { de }
     }
@@ -547,6 +609,7 @@ impl<'de> EnumAccess<'de> for Enum<'_, 'de> {
     type Error = Error;
     type Variant = Self;
 
+    #[inline]
     fn variant_seed<V>(self, seed: V) -> Result<(V::Value, Self::Variant)>
     where
         V: DeserializeSeed<'de>,
@@ -561,7 +624,8 @@ impl<'de> EnumAccess<'de> for Enum<'_, 'de> {
             }
             v => panic!(
                 "unsupported enum variant for AMQP field value: {}, cursor: {}",
-                v, self.de.cursor
+                v,
+                self.de.cursor()
             ),
         }
     }
@@ -572,10 +636,12 @@ impl<'de> EnumAccess<'de> for Enum<'_, 'de> {
 impl<'de> VariantAccess<'de> for Enum<'_, 'de> {
     type Error = Error;
 
+    #[inline]
     fn unit_variant(self) -> Result<()> {
         Ok(())
     }
 
+    #[inline]
     fn newtype_variant_seed<T>(self, seed: T) -> Result<T::Value>
     where
         T: DeserializeSeed<'de>,
@@ -583,6 +649,7 @@ impl<'de> VariantAccess<'de> for Enum<'_, 'de> {
         seed.deserialize(self.de)
     }
 
+    #[inline]
     fn tuple_variant<V>(self, len: usize, visitor: V) -> Result<V::Value>
     where
         V: Visitor<'de>,
@@ -590,6 +657,7 @@ impl<'de> VariantAccess<'de> for Enum<'_, 'de> {
         de::Deserializer::deserialize_tuple(self.de, len, visitor)
     }
 
+    #[inline]
     fn struct_variant<V>(self, fields: &'static [&'static str], visitor: V) -> Result<V::Value>
     where
         V: Visitor<'de>,
@@ -813,5 +881,75 @@ mod tests {
         assert_eq!(b"beef".to_vec(), result.m_owned_bytes.1);
         assert_eq!(Some(b'o'), result.m_opt);
         assert_eq!(0, std::mem::size_of_val(&result.m_unit));
+    }
+
+    #[test]
+    fn test_field_value_all_variants_and_nested_table_roundtrip() {
+        use crate::to_bytes;
+
+        let mut nested = FieldTable::new();
+        nested.insert("n".try_into().unwrap(), FieldValue::u(7));
+
+        let mut table = FieldTable::new();
+        table.insert("t".try_into().unwrap(), FieldValue::t(true));
+        table.insert("b".try_into().unwrap(), FieldValue::b(-5));
+        table.insert("B".try_into().unwrap(), FieldValue::B(250));
+        table.insert("s".try_into().unwrap(), FieldValue::s(-300));
+        table.insert("u".try_into().unwrap(), FieldValue::u(60_000));
+        table.insert("I".try_into().unwrap(), FieldValue::I(-100_000));
+        table.insert("i".try_into().unwrap(), FieldValue::i(3_000_000));
+        table.insert("l".try_into().unwrap(), FieldValue::l(-9_000_000_000));
+        table.insert("f".try_into().unwrap(), FieldValue::f(-0.0_f32));
+        table.insert("d".try_into().unwrap(), FieldValue::d(f64::INFINITY));
+        table.insert(
+            "D".try_into().unwrap(),
+            FieldValue::D(DecimalValue::new(2, -1234)),
+        );
+        table.insert(
+            "S".try_into().unwrap(),
+            FieldValue::S("hello".try_into().unwrap()),
+        );
+        table.insert(
+            "A".try_into().unwrap(),
+            FieldValue::A(FieldArray::try_from(vec![FieldValue::t(false), FieldValue::V]).unwrap()),
+        );
+        table.insert("T".try_into().unwrap(), FieldValue::T(1_700_000_000));
+        table.insert("F".try_into().unwrap(), FieldValue::F(nested));
+        table.insert("V".try_into().unwrap(), FieldValue::V);
+        table.insert(
+            "x".try_into().unwrap(),
+            FieldValue::x(ByteArray::try_from(vec![1, 2, 3]).unwrap()),
+        );
+
+        let encoded = to_bytes(&table).unwrap();
+        let decoded: FieldTable = from_bytes(&encoded).unwrap();
+        assert_eq!(table, decoded);
+
+        // Preserve -0.0 sign bit through round-trip
+        if let Some(FieldValue::f(v)) = decoded.get(&"f".try_into().unwrap()) {
+            assert_eq!(v.to_bits(), (-0.0_f32).to_bits());
+        } else {
+            panic!("expected FieldValue::f");
+        }
+    }
+
+    #[test]
+    fn test_unknown_field_value_tag_and_byte_len_overrun() {
+        use crate::Error;
+
+        // Unknown ASCII alphabetic tag returns Err(Message(_)), not Ok
+        let err = from_bytes::<FieldValue>(&[b'Z']).unwrap_err();
+        assert!(matches!(err, Error::Message(_)));
+
+        // FieldArray declared length = 2 bytes, but contains a u32 ('i' + 4 bytes = 5 bytes)
+        // followed by trailing data so total input has enough bytes.
+        let overrun = [0x00, 0x00, 0x00, 0x02, b'i', 0, 0, 0, 1];
+        let err = from_bytes::<FieldArray>(&overrun).unwrap_err();
+        assert!(matches!(err, Error::Syntax));
+
+        // FieldTable declared length = 3 bytes, key "a" (2 bytes) + 'i' + u32 (5 bytes) overruns.
+        let table_overrun = [0x00, 0x00, 0x00, 0x03, 0x01, b'a', b'i', 0, 0, 0, 1];
+        let err = from_bytes::<FieldTable>(&table_overrun).unwrap_err();
+        assert!(matches!(err, Error::Syntax));
     }
 }
